@@ -359,6 +359,10 @@ impl App {
         let Some(i) = self.invite.clone() else {
             return;
         };
+        // Request a fresh report without hitting the server's 15-second upload limit.
+        if self.last_support.elapsed() >= Duration::from_secs(17) {
+            self.last_support = Instant::now() - Duration::from_secs(31);
+        }
         if let Err(e) = self
             .installation
             .as_ref()
@@ -640,7 +644,7 @@ impl eframe::App for App {
             // A legacy setting without the current consent version is NOT sending; show it unticked.
             let mut sharing = self.settings.support_diagnostics && self.settings.support_consent_version == 1;
             if ui.checkbox(&mut sharing,"Share private WoW support reports with my server owner").changed(){self.settings.support_diagnostics=sharing;self.support_policy.fetch_add(1,Ordering::SeqCst);self.settings.support_consent_version=if sharing{1}else{0};self.support_last=None;self.last_support=Instant::now()-Duration::from_secs(31);self.save();}
-            ui.weak("Only bounded game errors, version, connection/control state and your launched game's responsiveness. No screenshots, passwords or remote control.");
+            ui.weak("Reports include game errors, build and install status, connection and control state, and game responsiveness. Install reports omit file names and paths.");
             let summary = support_summary(sharing, self.invite.is_some(), self.support_last.as_ref());
             if sharing && (self.invite.is_none() || self.support_last.as_ref().is_some_and(|r| r.is_err())) { ui.colored_label(egui::Color32::from_rgb(245,190,110), summary); } else { ui.label(summary); }
         });

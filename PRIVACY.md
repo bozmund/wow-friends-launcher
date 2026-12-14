@@ -9,6 +9,7 @@ Support reporting defaults to off. An existing explicit support opt-in can be mi
 When enabled, the launcher sends a bounded report to the invited server approximately every 30 seconds, including before a successful game launch. It reads only:
 
 - The selected game's version metadata.
+- A read-only check of the selected executable's size and sampled fingerprint (up to 128 KiB), plus whether the fixed Cache, ADB and WDB folders contain nonempty files. The report sends only these summaries, with no install paths, cache filenames, or file contents.
 - Bounded tails of known game graphics/general logs and its own connector log.
 - The header of the latest game crash text, stopping before memory/DBG-DATA and environment sections.
 - Its own support addon's saved observations, not other addons' saved data. Saved observations become available when the game saves them.

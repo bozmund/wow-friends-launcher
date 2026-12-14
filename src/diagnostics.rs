@@ -1,9 +1,10 @@
 use crate::config::{Invitation, Settings};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{ErrorKind, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -55,6 +56,100 @@ fn tail(path: &Path) -> String {
     let mut b = Vec::new();
     let _ = f.take(16000).read_to_end(&mut b);
     redact(&String::from_utf8_lossy(&b))
+}
+fn linked(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+fn cache_state(path: &Path) -> &'static str {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if linked(&metadata) => return "linked",
+        Ok(metadata) if !metadata.is_dir() => return "not-directory",
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return "missing",
+        Err(_) => return "unreadable",
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return "unreadable";
+    };
+    let mut saw_entry = false;
+    for (index, entry) in entries.enumerate() {
+        if index == 128 {
+            return "limit-reached";
+        }
+        let Ok(entry) = entry else {
+            return "unreadable";
+        };
+        saw_entry = true;
+        let Ok(kind) = entry.file_type() else {
+            return "unreadable";
+        };
+        if kind.is_file() {
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                return "unreadable";
+            };
+            if !linked(&metadata) && metadata.len() > 0 {
+                return "populated";
+            }
+        }
+    }
+    if saw_entry {
+        "no-nonempty-files"
+    } else {
+        "empty"
+    }
+}
+
+fn executable_sample(path: &Path) -> std::io::Result<(u64, String)> {
+    const SAMPLE: u64 = 64 * 1024;
+    let mut file = fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut digest = Sha256::new();
+    digest.update(length.to_le_bytes());
+    let mut bytes = vec![0; length.min(SAMPLE) as usize];
+    file.read_exact(&mut bytes)?;
+    digest.update(&bytes);
+    if length > SAMPLE {
+        let tail = (length - SAMPLE).min(SAMPLE);
+        file.seek(SeekFrom::End(-(tail as i64)))?;
+        bytes.resize(tail as usize, 0);
+        file.read_exact(&mut bytes)?;
+        digest.update(&bytes);
+    }
+    Ok((length, hex::encode(&digest.finalize()[..12])))
+}
+
+fn install_profile(game: &Path, folder: &Path) -> String {
+    let executable = match fs::symlink_metadata(game) {
+        Ok(metadata) if linked(&metadata) => "linked".to_string(),
+        Ok(metadata) if metadata.is_file() => match executable_sample(game) {
+            Ok((size, sample)) => format!("bytes={size} sample-v1={sample}"),
+            Err(_) => "unreadable".to_string(),
+        },
+        Ok(_) => "not-file".to_string(),
+        Err(error) if error.kind() == ErrorKind::NotFound => "missing".to_string(),
+        Err(_) => "unreadable".to_string(),
+    };
+    let cache = folder.join("Cache");
+    let state = cache_state(&cache);
+    let cache_section = |name| match state {
+        "populated" | "empty" | "no-nonempty-files" | "limit-reached" => {
+            cache_state(&cache.join(name))
+        }
+        _ => "unchecked",
+    };
+    format!(
+        "Install check: Wow.exe {executable}; Cache={state}; ADB={}; WDB={}",
+        cache_section("ADB"),
+        cache_section("WDB")
+    )
 }
 fn control_profile(folder: &Path) -> String {
     let addon = folder.join("Interface/AddOns/JansInputDiagnostics");
@@ -220,6 +315,12 @@ pub fn collect(
             *s = redact(s);
         });
     }
+    if let Some(game) = &settings.game
+        && let Some(folder) = game.parent()
+        && let Some(client) = logs.get_mut("client")
+    {
+        client.insert_str(0, &format!("{}\n", install_profile(game, folder)));
+    }
     Report {
         version: 1,
         session: session.chars().take(64).collect(),
@@ -353,5 +454,22 @@ mod tests {
         ] {
             assert!(!text.contains(secret));
         }
+    }
+
+    #[test]
+    fn install_report_summarizes_files_without_disclosing_paths_or_names() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("private-path");
+        fs::create_dir_all(folder.join("Cache/ADB")).unwrap();
+        fs::create_dir_all(folder.join("Cache/WDB")).unwrap();
+        let game = folder.join("Wow.exe");
+        fs::write(&game, b"private game bytes").unwrap();
+        fs::write(folder.join("Cache/ADB/private-name.bin"), b"cache contents").unwrap();
+        let report = install_profile(&game, &folder);
+        assert!(report.contains("Wow.exe bytes=18 sample-v1="));
+        assert!(report.contains("ADB=populated; WDB=empty"));
+        assert!(!report.contains("private"));
+        assert!(!report.contains("cache contents"));
+        assert_eq!(cache_state(&folder.join("missing")), "missing");
     }
 }
